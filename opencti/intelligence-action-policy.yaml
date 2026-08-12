@@ -1,0 +1,8 @@
+version: 1
+policy:
+  name: human-approved-threat-intelligence-action
+  rules:
+    - Raw or unreviewed intelligence must not automatically revoke an identity, block a payment, interrupt a safety workflow or deny statutory access.
+    - Every enrichment result must retain source, confidence, score, validity/expiry and matching rationale.
+    - Indicators with expired validity or unknown provenance must not be used for enforcement decisions.
+    - Any approved automated response must be scoped, reversible, tested and linked to an incident playbook.

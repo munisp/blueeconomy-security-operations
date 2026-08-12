@@ -1,0 +1,27 @@
+version: 1
+status: design-baseline
+roles:
+  - name: platform_operator
+    purpose: Operates approved platform services without unrestricted access to restricted business records.
+    privileged: true
+    review_frequency: quarterly
+  - name: soc_analyst
+    purpose: Investigates security alerts and curated intelligence within assigned tenant and classification boundaries.
+    privileged: false
+    review_frequency: quarterly
+  - name: threat_intelligence_curator
+    purpose: Curates intelligence source provenance, confidence, expiry and sharing caveats.
+    privileged: true
+    review_frequency: quarterly
+  - name: maritime_evidence_operator
+    purpose: Processes evidence workflow tasks permitted by agency, purpose and classification policy.
+    privileged: false
+    review_frequency: quarterly
+  - name: waterway_safety_operator
+    purpose: Reviews safety cases and telemetry alerts assigned to the authorised operational area.
+    privileged: false
+    review_frequency: quarterly
+constraints:
+  - No role grants standing cross-domain superuser access.
+  - Privileged roles require individual identity, MFA and managed elevation.
+  - Break-glass access requires a separately audited approval and retrospective review.

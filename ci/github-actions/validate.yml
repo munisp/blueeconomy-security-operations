@@ -1,0 +1,20 @@
+name: Validate Security Operations Baseline
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  validate-policy-documents:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Ensure no private keys or credentials are committed
+        run: |
+          ! git grep -nEI 'BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY|AKIA[0-9A-Z]{16}' -- ':!docs/'
+      - name: Validate required policy files
+        run: |
+          test -s keycloak/role-model.yaml
+          test -s opencti/intelligence-action-policy.yaml
+          test -s wazuh/detection-engineering-lifecycle.md
