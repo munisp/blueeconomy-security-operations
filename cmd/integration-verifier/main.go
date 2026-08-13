@@ -23,6 +23,9 @@ func main() {
 		fmt.Fprintln(os.Stderr, "both --config and --evidence are required; no endpoint defaults are available")
 		os.Exit(2)
 	}
+	if err := verify.ValidateEvidencePath(configPath, evidencePath); err != nil {
+		fail(err)
+	}
 
 	config, err := verify.LoadConfig(configPath)
 	if err != nil {

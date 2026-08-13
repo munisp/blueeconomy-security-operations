@@ -99,13 +99,8 @@ func checkEndpoint(parent context.Context, requireHTTPS bool, endpoint Endpoint)
 	}
 
 	client := &http.Client{
-		Timeout: endpoint.Timeout(),
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if endpoint.AllowRedirects {
-				return nil
-			}
-			return http.ErrUseLastResponse
-		},
+		Timeout:       endpoint.Timeout(),
+		CheckRedirect: redirectPolicy(requireHTTPS, endpoint),
 	}
 
 	response, err := client.Do(request)
@@ -191,6 +186,31 @@ func failed(result Result, category string, err error) Result {
 	result.FailureCategory = category
 	result.FailureDetail = err.Error()
 	return result
+}
+
+func redirectPolicy(requireHTTPS bool, endpoint Endpoint) func(*http.Request, []*http.Request) error {
+	approved, err := url.ParseRequestURI(endpoint.URL)
+	return func(request *http.Request, via []*http.Request) error {
+		if !endpoint.AllowRedirects {
+			return http.ErrUseLastResponse
+		}
+		if err != nil {
+			return fmt.Errorf("parse approved redirect origin: %w", err)
+		}
+		if len(via) > 5 {
+			return errors.New("redirect limit exceeded")
+		}
+		if request.URL.User != nil || request.URL.RawQuery != "" || request.URL.Fragment != "" {
+			return errors.New("redirect target must not contain credentials, query parameters or fragments")
+		}
+		if requireHTTPS && request.URL.Scheme != "https" {
+			return errors.New("redirect target must use HTTPS when require_https is true")
+		}
+		if request.URL.Scheme != approved.Scheme || !strings.EqualFold(request.URL.Host, approved.Host) {
+			return errors.New("redirect target must retain the explicitly approved scheme and authority")
+		}
+		return nil
+	}
 }
 
 func statusExpected(actual int, expected []int) bool {

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -51,6 +52,24 @@ func LoadConfig(path string) (Config, error) {
 		return Config{}, err
 	}
 	return config, nil
+}
+
+func ValidateEvidencePath(configPath, evidencePath string) error {
+	if strings.TrimSpace(configPath) == "" || strings.TrimSpace(evidencePath) == "" {
+		return errors.New("configuration and evidence paths are required")
+	}
+	canonicalConfig, err := filepath.Abs(configPath)
+	if err != nil {
+		return fmt.Errorf("canonicalize configuration path: %w", err)
+	}
+	canonicalEvidence, err := filepath.Abs(evidencePath)
+	if err != nil {
+		return fmt.Errorf("canonicalize evidence path: %w", err)
+	}
+	if canonicalConfig == canonicalEvidence || canonicalConfig == canonicalEvidence+".tmp" {
+		return errors.New("evidence path or staging path must not overwrite the integration configuration")
+	}
+	return nil
 }
 
 func (c Config) Validate() error {
