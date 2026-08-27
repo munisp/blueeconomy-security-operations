@@ -135,3 +135,24 @@ secret manager; the token never appears in files). Failure modes:
 ```bash
 go build ./... && go vet ./... && go test -race ./...
 ```
+
+### Live PostgreSQL integration tests
+
+The `internal/state` PostgresStore has `-tags integration` coverage of the
+sliding-window, replay-dedup, retention and cross-workstream correlation
+semantics against a real PostgreSQL. It fails closed when
+`DETECTION_TEST_DATABASE_URL` is absent (never silently skipped):
+
+```bash
+docker run -d --name detection-pg --network host \
+  -e POSTGRES_DB=blueeconomy_detection -e POSTGRES_USER=blueeconomy \
+  -e POSTGRES_PASSWORD=local-only-integration-password \
+  postgres:16.4@sha256:e62fbf9d3e2b49816a32c400ed2dba83e3b361e6833e624024309c35d334b412
+DETECTION_TEST_DATABASE_URL='postgres://blueeconomy:local-only-integration-password@127.0.0.1:5432/blueeconomy_detection?sslmode=disable' \
+  go test -tags integration -race -count=1 ./internal/state
+docker rm -f detection-pg
+```
+
+CI (`.github/workflows/integration.yml`) runs the same suite on every pull
+request with a digest-pinned PostgreSQL `services:` container and uploads
+service logs as artifacts on failure.
