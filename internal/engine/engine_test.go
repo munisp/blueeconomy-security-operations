@@ -1,0 +1,195 @@
+package engine
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"testing"
+	"time"
+
+	"github.com/munisp/blueeconomy-security-operations/internal/alert"
+	"github.com/munisp/blueeconomy-security-operations/internal/rules"
+	"github.com/munisp/blueeconomy-security-operations/internal/state"
+)
+
+var testNow = time.Date(2026, 1, 2, 12, 0, 0, 0, time.UTC)
+
+type capturedPublication struct {
+	Topic string
+	Key   string
+	Value []byte
+}
+
+type fakePublisher struct {
+	published []capturedPublication
+	err       error
+}
+
+func (p *fakePublisher) Publish(_ context.Context, topic, key string, value []byte) error {
+	if p.err != nil {
+		return p.err
+	}
+	p.published = append(p.published, capturedPublication{Topic: topic, Key: key, Value: value})
+	return nil
+}
+
+func (p *fakePublisher) Close() error { return nil }
+
+func testEngine(store state.Store, publisher Publisher) *Engine {
+	document := rules.Document{Version: 1, Rules: []rules.Rule{
+		{Name: "bulk-pii-access", Type: rules.TypeBulkPIIAccess, Enabled: true,
+			Severity: "high", WindowRaw: "5m", Params: map[string]any{"distinct_subjects": 2}},
+		{Name: "cross-workstream-correlation", Type: rules.TypeCrossWorkstream, Enabled: true,
+			Severity: "critical", WindowRaw: "15m", Params: map[string]any{"min_workstreams": 2}},
+	}}
+	detectors, correlator, err := rules.BuildDetectors(document)
+	if err != nil {
+		panic(err)
+	}
+	return &Engine{
+		Detectors:  detectors,
+		Correlator: correlator,
+		Store:      store,
+		Publisher:  publisher,
+		Logger:     slog.New(slog.NewJSONHandler(io.Discard, nil)),
+		Retention:  time.Hour,
+		Now:        func() time.Time { return testNow },
+	}
+}
+
+func piiEvent(t *testing.T, eventID, principal string, subjects ...string) Message {
+	t.Helper()
+	entries := ""
+	for _, subject := range subjects {
+		if entries != "" {
+			entries += ","
+		}
+		entries += fmt.Sprintf(`{"resource":{"resourceType":"Patient","id":%q}}`, subject)
+	}
+	raw := fmt.Sprintf(`{
+	  "envelopeVersion": "blueeconomy.event.v1",
+	  "eventId": %q, "eventType": "data.pii.read",
+	  "occurredAt": %q, "producer": "cvff-api", "correlationId": "c-1",
+	  "bundle": {"resourceType":"Bundle","entry":[%s]},
+	  "provenance": {"principalId": %q, "principalRole": "analyst", "signature": "c2ln", "ledgerCommitHash": ""},
+	  "classification": "CONFIDENTIAL"
+	}`, eventID, testNow.Format(time.RFC3339), entries, principal)
+	return Message{Topic: "cvff.applications", Key: eventID, Value: []byte(raw)}
+}
+
+func TestProcessEventPublishesAlertEnvelope(t *testing.T) {
+	store := state.NewMemoryStore()
+	publisher := &fakePublisher{}
+	eng := testEngine(store, publisher)
+	ctx := context.Background()
+
+	// Below threshold: no alert.
+	count, err := eng.ProcessEvent(ctx, piiEvent(t, "e1", "p-1", "s-1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if count != 0 || len(publisher.published) != 0 {
+		t.Fatalf("expected no alert, got %d findings", count)
+	}
+	// Threshold reached: one alert in the platform envelope.
+	count, err = eng.ProcessEvent(ctx, piiEvent(t, "e2", "p-1", "s-2"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if count != 1 || len(publisher.published) != 1 {
+		t.Fatalf("expected one alert, got %d findings / %d publications", count, len(publisher.published))
+	}
+	publication := publisher.published[0]
+	if publication.Topic != alert.Topic {
+		t.Fatalf("alert topic = %q", publication.Topic)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(publication.Value, &decoded); err != nil {
+		t.Fatalf("alert must be valid JSON: %v", err)
+	}
+	if decoded["classification"] != "CONFIDENTIAL" {
+		t.Fatalf("alert classification = %v", decoded["classification"])
+	}
+	if decoded["eventType"] != alert.AlertEventType || decoded["producer"] != alert.Producer {
+		t.Fatalf("unexpected alert envelope: %v", decoded)
+	}
+	provenance, ok := decoded["provenance"].(map[string]any)
+	if !ok || len(fmt.Sprint(provenance["ledgerCommitHash"])) != 64 {
+		t.Fatalf("alert must carry a ledgerCommitHash, got %v", decoded["provenance"])
+	}
+}
+
+func TestProcessEventSkipsMalformedAndFailsOnEgress(t *testing.T) {
+	store := state.NewMemoryStore()
+	publisher := &fakePublisher{}
+	eng := testEngine(store, publisher)
+	ctx := context.Background()
+
+	// Malformed payloads are logged and skipped without failing the loop.
+	count, err := eng.ProcessEvent(ctx, Message{Topic: "cvff.applications", Value: []byte("{not json")})
+	if err != nil || count != 0 {
+		t.Fatalf("malformed event: count=%d err=%v", count, err)
+	}
+
+	// Egress failure must surface so the consumer does not commit.
+	publisher.err = errors.New("broker unavailable")
+	_, err = eng.ProcessEvent(ctx, piiEvent(t, "e1", "p-1", "s-1", "s-2"))
+	if err == nil {
+		t.Fatal("expected egress failure to be returned")
+	}
+}
+
+type fakeConsumer struct {
+	messages  []Message
+	committed int
+}
+
+func (c *fakeConsumer) Fetch(ctx context.Context) (Message, error) {
+	if len(c.messages) == 0 {
+		<-ctx.Done()
+		return Message{}, ctx.Err()
+	}
+	message := c.messages[0]
+	c.messages = c.messages[1:]
+	return message, nil
+}
+
+func (c *fakeConsumer) Commit(_ context.Context, _ Message) error {
+	c.committed++
+	return nil
+}
+
+func (c *fakeConsumer) Close() error { return nil }
+
+func TestRunConsumesUntilCancelled(t *testing.T) {
+	store := state.NewMemoryStore()
+	eng := testEngine(store, &fakePublisher{})
+	consumer := &fakeConsumer{messages: []Message{
+		piiEvent(t, "e1", "p-1", "s-1"),
+		piiEvent(t, "e2", "p-1", "s-2"),
+	}}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := eng.Run(ctx, consumer); err != nil {
+		t.Fatal(err)
+	}
+	if consumer.committed != 2 {
+		t.Fatalf("committed = %d, expected 2", consumer.committed)
+	}
+}
+
+func TestWorkstreamDerivation(t *testing.T) {
+	for topic, expected := range map[string]string{
+		"cvff.applications.v1": "cvff",
+		"ports.operations":     "ports",
+		"ferries.schedules":    "ferries",
+		"unprefixed":           "unprefixed",
+	} {
+		if actual := workstreamOf(topic); actual != expected {
+			t.Fatalf("workstreamOf(%q) = %q, expected %q", topic, actual, expected)
+		}
+	}
+}

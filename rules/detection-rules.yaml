@@ -1,0 +1,43 @@
+# Detection rule document for the BlueEconomy detection engine.
+# Thresholds are initial governance-reviewed values for non-production
+# tuning; changes follow the detection-engineering lifecycle in
+# wazuh/detection-engineering-lifecycle.md (hypothesis, review, test, rollback).
+version: 1
+rules:
+  - name: role-mix-4party
+    type: cvff-role-mix
+    enabled: true
+    severity: high
+    window: 720h
+    params: {}
+  - name: bulk-pii-access
+    type: bulk-pii-access
+    enabled: true
+    severity: high
+    window: 5m
+    params:
+      distinct_subjects: 10
+  - name: credential-stuffing-signal
+    type: credential-stuffing
+    enabled: true
+    severity: medium
+    window: 1m
+    params:
+      failure_threshold: 20
+      distinct_usernames: 5
+  - name: ledger-envelope-hash-mismatch
+    type: ledger-hash-mismatch
+    enabled: true
+    severity: high
+    window: 1h
+    params:
+      applies_to:
+        - ledger.entry.committed
+        - cvff.ledger.committed
+  - name: cross-workstream-correlation
+    type: cross-workstream-correlation
+    enabled: true
+    severity: critical
+    window: 15m
+    params:
+      min_workstreams: 2
