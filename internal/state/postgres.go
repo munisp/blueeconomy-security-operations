@@ -67,6 +67,11 @@ func OpenPostgres(ctx context.Context, dsn string) (*PostgresStore, error) {
 	return &PostgresStore{db: db}, nil
 }
 
+// Ping verifies connectivity for readiness probes.
+func (s *PostgresStore) Ping(ctx context.Context) error {
+	return s.db.PingContext(ctx)
+}
+
 func (s *PostgresStore) Record(ctx context.Context, event Event) error {
 	_, err := s.db.ExecContext(ctx, `
 INSERT INTO detection_window_events (rule, window_key, member, event_id, occurred_at)

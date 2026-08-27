@@ -95,6 +95,21 @@ explicit configuration:
 | `BESEC_KAFKA_SASL_USERNAME` / `BESEC_KAFKA_SASL_PASSWORD` | Optional SASL/PLAIN; both or neither. Values are injected by the approved secret manager. |
 | `BESEC_POSTGRES_DSN` | PostgreSQL DSN for durable window state. No default; mandatory. |
 | `BESEC_WINDOW_RETENTION` | Window-state retention Go duration (default `24h`); older rows are pruned. |
+| `BESEC_HEALTH_LISTEN_ADDRESS` | Optional operational listener for `GET /healthz`, `GET /readyz` (fails closed when PostgreSQL is unreachable) and `GET /metrics`. Unset means the listener stays off. |
+
+### Telemetry
+
+The engine wires `internal/telemetry` (OpenTelemetry + Prometheus). Every
+consumed event is traced in a `detection-engine.process_event` consumer span
+carrying `detection.event_id`, `detection.workstream`, the finding count and a
+`detection.alert` span event per published alert. Tracing is **disabled by
+default** with an explicit no-op tracer and a startup log line; setting
+`OTEL_EXPORTER_OTLP_ENDPOINT` (`host:port`, no scheme/credentials) enables
+OTLP gRPC export. `OTEL_EXPORTER_OTLP_INSECURE`, `OTEL_SERVICE_NAME` and
+`OTEL_SDK_DISABLED` (true/false only) are honoured; malformed or contradictory
+telemetry configuration fails closed at startup. Metrics are local-only
+(private Prometheus registry) and are scraped via `GET /metrics` on the
+optional operational listener above.
 
 The rule document path is supplied with `--rules`. Build the runtime image
 with the repository [`Dockerfile`](Dockerfile) (multi-stage, distroless,

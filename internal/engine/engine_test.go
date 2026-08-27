@@ -10,6 +10,9 @@ import (
 	"testing"
 	"time"
 
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+
 	"github.com/munisp/blueeconomy-security-operations/internal/alert"
 	"github.com/munisp/blueeconomy-security-operations/internal/rules"
 	"github.com/munisp/blueeconomy-security-operations/internal/state"
@@ -78,6 +81,39 @@ func piiEvent(t *testing.T, eventID, principal string, subjects ...string) Messa
 	  "classification": "CONFIDENTIAL"
 	}`, eventID, testNow.Format(time.RFC3339), entries, principal)
 	return Message{Topic: "cvff.applications", Key: eventID, Value: []byte(raw)}
+}
+
+// TestProcessEventCreatesDetectionSpan proves the engine traces each consumed
+// event and records detection outcomes as span attributes/events.
+func TestProcessEventCreatesDetectionSpan(t *testing.T) {
+	recorder := tracetest.NewSpanRecorder()
+	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+	t.Cleanup(func() { _ = provider.Shutdown(context.Background()) })
+	store := state.NewMemoryStore()
+	publisher := &fakePublisher{}
+	eng := testEngine(store, publisher)
+	eng.Tracer = provider.Tracer("detection-engine-test")
+
+	if _, err := eng.ProcessEvent(context.Background(), piiEvent(t, "e-span", "p-1", "s-1")); err != nil {
+		t.Fatal(err)
+	}
+	spans := recorder.Ended()
+	if len(spans) != 1 {
+		t.Fatalf("exactly one detection span expected, got %d", len(spans))
+	}
+	span := spans[0]
+	if span.Name() != "detection-engine.process_event" {
+		t.Fatalf("span name = %q", span.Name())
+	}
+	found := false
+	for _, item := range span.Attributes() {
+		if string(item.Key) == "detection.event_id" && item.Value.AsString() == "e-span" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("detection.event_id attribute missing from %v", span.Attributes())
+	}
 }
 
 func TestProcessEventPublishesAlertEnvelope(t *testing.T) {

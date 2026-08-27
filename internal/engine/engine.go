@@ -12,6 +12,10 @@ import (
 	"strings"
 	"time"
 
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
+
 	"github.com/munisp/blueeconomy-security-operations/internal/alert"
 	"github.com/munisp/blueeconomy-security-operations/internal/envelope"
 	"github.com/munisp/blueeconomy-security-operations/internal/rules"
@@ -51,6 +55,10 @@ type Engine struct {
 	Store      state.Store
 	Publisher  Publisher
 	Logger     *slog.Logger
+	// Tracer traces per-event detection spans. Nil selects the global
+	// (no-op unless configured) tracer, keeping tests and disabled-mode
+	// deployments free of SDK state.
+	Tracer trace.Tracer
 	// Retention bounds how long window state is kept; the engine prunes data
 	// older than Retention after each processed event.
 	Retention time.Duration
@@ -62,6 +70,10 @@ type Engine struct {
 // engine failures); storage or egress failures are returned to the caller so
 // the consumer does not commit and the event is redelivered.
 func (e *Engine) ProcessEvent(ctx context.Context, message Message) (int, error) {
+	ctx, span := e.tracer().Start(ctx, "detection-engine.process_event",
+		trace.WithSpanKind(trace.SpanKindConsumer),
+		trace.WithAttributes(attribute.String("messaging.kafka.topic", message.Topic)))
+	defer span.End()
 	now := e.now()
 	env, err := envelope.Parse(message.Value)
 	if err != nil {
@@ -70,6 +82,10 @@ func (e *Engine) ProcessEvent(ctx context.Context, message Message) (int, error)
 		return 0, nil
 	}
 	workstream := workstreamOf(message.Topic)
+	span.SetAttributes(
+		attribute.String("detection.event_id", env.EventID),
+		attribute.String("detection.workstream", workstream),
+	)
 	obs, err := env.Normalize(workstream)
 	if err != nil {
 		e.logger().Warn("rejected event with malformed fhir bundle",
@@ -105,6 +121,11 @@ func (e *Engine) ProcessEvent(ctx context.Context, message Message) (int, error)
 		if err := e.Publisher.Publish(ctx, alert.Topic, alertEnvelope.EventID, encoded); err != nil {
 			return 0, fmt.Errorf("publish alert to %s: %w", alert.Topic, err)
 		}
+		span.AddEvent("detection.alert", trace.WithAttributes(
+			attribute.String("detection.rule", finding.Rule),
+			attribute.String("detection.severity", finding.Severity),
+			attribute.String("detection.alert_event_id", alertEnvelope.EventID),
+		))
 		e.logger().Info("detection alert",
 			"rule", finding.Rule,
 			"severity", finding.Severity,
@@ -122,6 +143,7 @@ func (e *Engine) ProcessEvent(ctx context.Context, message Message) (int, error)
 			return len(findings), fmt.Errorf("prune window state: %w", err)
 		}
 	}
+	span.SetAttributes(attribute.Int("detection.findings", len(findings)))
 	return len(findings), nil
 }
 
@@ -144,6 +166,14 @@ func (e *Engine) Run(ctx context.Context, consumer Consumer) error {
 			return fmt.Errorf("commit event offset: %w", err)
 		}
 	}
+}
+
+// tracer resolves the configured tracer, defaulting to the global no-op.
+func (e *Engine) tracer() trace.Tracer {
+	if e.Tracer != nil {
+		return e.Tracer
+	}
+	return otel.Tracer("blueeconomy-security-operations")
 }
 
 func (e *Engine) now() time.Time {

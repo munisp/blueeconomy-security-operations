@@ -17,14 +17,22 @@ import (
 	"syscall"
 	"time"
 
+	"net/http"
+
 	"github.com/munisp/blueeconomy-security-operations/internal/engine"
 	"github.com/munisp/blueeconomy-security-operations/internal/kafkax"
 	"github.com/munisp/blueeconomy-security-operations/internal/rules"
 	"github.com/munisp/blueeconomy-security-operations/internal/state"
+	"github.com/munisp/blueeconomy-security-operations/internal/telemetry"
 )
 
 const envPostgresDSN = "BESEC_POSTGRES_DSN"
 const envWindowRetention = "BESEC_WINDOW_RETENTION"
+
+// envHealthListenAddress optionally enables the operational HTTP listener
+// (/healthz, /readyz, /metrics). Unset means the listener stays off; the
+// setting is explicit because this process is a Kafka consumer, not an API.
+const envHealthListenAddress = "BESEC_HEALTH_LISTEN_ADDRESS"
 
 func main() {
 	var rulesPath string
@@ -97,6 +105,28 @@ func run(rulesPath string, logger *slog.Logger) error {
 		"rules", len(detectors), "topics", transport.Topics,
 		"alertTopic", transport.AlertTopic, "retention", retention.String())
 
+	telemetryConfig, err := telemetry.LoadConfig("blueeconomy-security-operations")
+	if err != nil {
+		return err
+	}
+	pipeline, err := telemetry.Setup(ctx, telemetryConfig)
+	if err != nil {
+		return fmt.Errorf("setup telemetry: %w", err)
+	}
+	defer func() {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := pipeline.Shutdown(shutdownCtx); err != nil {
+			logger.Error("telemetry shutdown failed", "error", err.Error())
+		}
+	}()
+	if pipeline.Enabled() {
+		logger.Info("telemetry enabled", "otlpEndpoint", telemetryConfig.Endpoint)
+	} else {
+		logger.Info("telemetry tracing disabled (OTEL_EXPORTER_OTLP_ENDPOINT not set); explicit no-op tracer active")
+	}
+	serveOperationalEndpoints(ctx, store, pipeline, logger)
+
 	detection := &engine.Engine{
 		Detectors:  detectors,
 		Correlator: correlator,
@@ -104,6 +134,49 @@ func run(rulesPath string, logger *slog.Logger) error {
 		Publisher:  publisher,
 		Logger:     logger,
 		Retention:  retention,
+		Tracer:     pipeline.Tracer(),
 	}
 	return detection.Run(ctx, consumer)
+}
+
+// serveOperationalEndpoints starts the /healthz, /readyz and /metrics listener
+// when BESEC_HEALTH_LISTEN_ADDRESS is set; /readyz fails closed (503) when the
+// window-state store is unreachable. The listener never carries detection
+// traffic and shuts down with the process context.
+func serveOperationalEndpoints(ctx context.Context, store *state.PostgresStore, pipeline *telemetry.Telemetry, logger *slog.Logger) {
+	address := os.Getenv(envHealthListenAddress)
+	if address == "" {
+		logger.Info("operational listener disabled (BESEC_HEALTH_LISTEN_ADDRESS not set)")
+		return
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", func(response http.ResponseWriter, _ *http.Request) {
+		response.Header().Set("Content-Type", "application/json")
+		response.WriteHeader(http.StatusOK)
+		_, _ = response.Write([]byte(`{"status":"ok"}`))
+	})
+	mux.HandleFunc("GET /readyz", func(response http.ResponseWriter, request *http.Request) {
+		probeCtx, cancel := context.WithTimeout(request.Context(), 2*time.Second)
+		defer cancel()
+		if err := store.Ping(probeCtx); err != nil {
+			http.Error(response, "window state store is not reachable", http.StatusServiceUnavailable)
+			return
+		}
+		response.Header().Set("Content-Type", "application/json")
+		_, _ = response.Write([]byte(`{"status":"ready"}`))
+	})
+	mux.Handle("GET /metrics", pipeline.MetricsHandler())
+	server := &http.Server{Addr: address, Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	go func() {
+		<-ctx.Done()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = server.Shutdown(shutdownCtx)
+	}()
+	go func() {
+		logger.Info("operational listener starting", "address", address)
+		if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			logger.Error("operational listener failed", "error", err.Error())
+		}
+	}()
 }
