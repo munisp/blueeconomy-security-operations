@@ -73,10 +73,10 @@ func piiEvent(t *testing.T, eventID, principal string, subjects ...string) Messa
 		entries += fmt.Sprintf(`{"resource":{"resourceType":"Patient","id":%q}}`, subject)
 	}
 	raw := fmt.Sprintf(`{
-	  "envelopeVersion": "blueeconomy.event.v1",
+	  "envelopeVersion": "1.0",
 	  "eventId": %q, "eventType": "data.pii.read",
 	  "occurredAt": %q, "producer": "cvff-api", "correlationId": "c-1",
-	  "bundle": {"resourceType":"Bundle","entry":[%s]},
+	  "fhir": {"resourceType":"Bundle","entry":[%s]},
 	  "provenance": {"principalId": %q, "principalRole": "analyst", "signature": "c2ln", "ledgerCommitHash": ""},
 	  "classification": "CONFIDENTIAL"
 	}`, eventID, testNow.Format(time.RFC3339), entries, principal)

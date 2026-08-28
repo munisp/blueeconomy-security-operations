@@ -17,13 +17,13 @@ var now = time.Date(2026, 1, 2, 12, 0, 0, 0, time.UTC)
 func makeEvent(t *testing.T, eventID, eventType, principal, bundle string) (envelope.Envelope, envelope.Observation) {
 	t.Helper()
 	raw := fmt.Sprintf(`{
-	  "envelopeVersion": "blueeconomy.event.v1",
+	  "envelopeVersion": "1.0",
 	  "eventId": %q,
 	  "eventType": %q,
 	  "occurredAt": %q,
 	  "producer": "test-producer",
 	  "correlationId": "corr-1",
-	  "bundle": %s,
+	  "fhir": %s,
 	  "provenance": {"principalId": %q, "principalRole": "analyst", "signature": "c2ln", "ledgerCommitHash": ""},
 	  "classification": "CONFIDENTIAL"
 	}`, eventID, eventType, now.Format(time.RFC3339), bundle, principal)
@@ -350,6 +350,218 @@ func TestLedgerHashMismatch(t *testing.T) {
 	}
 }
 
+// fraudBundle builds one flat ferry fraud-telemetry resource the way
+// ferry-ticketing emits it inside the FHIR message bundle.
+func fraudBundle(tripID, ticketID, principal string) string {
+	return fmt.Sprintf(`{"resourceType":"Bundle","entry":[{"resource":{
+	  "ticket_id": %q, "trip_id": %q, "principal_id": %q, "artifact_kid": "kid-1"
+	}}]}`, ticketID, tripID, principal)
+}
+
+// coldChainBundle builds one flat cold-chain resource (breach alert or
+// resolving telemetry) the way fisheries-traceability emits it.
+func coldChainBundle(alertID, consignmentID string) string {
+	if alertID == "" {
+		return fmt.Sprintf(`{"resourceType":"Bundle","entry":[{"resource":{"consignment_id": %q}}]}`, consignmentID)
+	}
+	return fmt.Sprintf(`{"resourceType":"Bundle","entry":[{"resource":{"alert_id": %q, "consignment_id": %q}}]}`, alertID, consignmentID)
+}
+
+// newSingleDetector builds one detector from a fully validated rule document,
+// mirroring the production Load path (Validate parses WindowRaw into Window).
+func newSingleDetector(t *testing.T, rule Rule) Detector {
+	t.Helper()
+	if err := rule.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	detectors, _, err := BuildDetectors(Document{Version: 1, Rules: []Rule{rule}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(detectors) != 1 {
+		t.Fatalf("expected one detector, got %d", len(detectors))
+	}
+	return detectors[0]
+}
+
+func TestFerryFraudBurstThresholdsAndIsolation(t *testing.T) {
+	detector := newSingleDetector(t, Rule{
+		Name: "ferry-fraud-burst", Type: TypeFerryFraudBurst, Enabled: true,
+		Severity: SeverityHigh, WindowRaw: "10m",
+		Params: map[string]any{"duplicate_presentation_threshold": 2, "verification_failure_threshold": 2},
+	})
+	var err error
+	store := state.NewMemoryStore()
+	ctx := context.Background()
+
+	// First duplicate presentation on trip-1: below threshold.
+	env, obs := makeEvent(t, "f1", envelope.EventFerryDuplicatePresentation, "gate-1", fraudBundle("trip-1", "tkt-1", "gate-1"))
+	findings, err := detector.Evaluate(ctx, env, obs, store, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(findings) != 0 {
+		t.Fatalf("single duplicate must not fire: %+v", findings)
+	}
+	// Second duplicate on the same voyage: burst fires.
+	env, obs = makeEvent(t, "f2", envelope.EventFerryDuplicatePresentation, "gate-1", fraudBundle("trip-1", "tkt-1", "gate-1"))
+	findings, err = detector.Evaluate(ctx, env, obs, store, now.Add(time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(findings) != 1 || findings[0].Indicator != "trip-1" || findings[0].IndicatorKind != "trip" {
+		t.Fatalf("expected duplicate burst finding for trip-1, got %+v", findings)
+	}
+
+	// Verification failures are tracked independently per voyage.
+	env, obs = makeEvent(t, "f3", envelope.EventFerryVerificationFailed, "gate-2", fraudBundle("trip-2", "tkt-9", "gate-2"))
+	findings, err = detector.Evaluate(ctx, env, obs, store, now.Add(time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(findings) != 0 {
+		t.Fatalf("single verification failure must not fire: %+v", findings)
+	}
+	env, obs = makeEvent(t, "f4", envelope.EventFerryVerificationFailed, "gate-2", fraudBundle("trip-2", "tkt-8", "gate-2"))
+	findings, err = detector.Evaluate(ctx, env, obs, store, now.Add(2*time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(findings) != 1 || findings[0].Indicator != "trip-2" {
+		t.Fatalf("expected verification-failure finding for trip-2, got %+v", findings)
+	}
+
+	// A different voyage is isolated from trip-1's duplicates.
+	env, obs = makeEvent(t, "f5", envelope.EventFerryDuplicatePresentation, "gate-3", fraudBundle("trip-3", "tkt-1", "gate-3"))
+	findings, err = detector.Evaluate(ctx, env, obs, store, now.Add(2*time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(findings) != 0 {
+		t.Fatalf("per-voyage isolation violated: %+v", findings)
+	}
+}
+
+func TestFerryFraudUnattributedVoyage(t *testing.T) {
+	detector := newSingleDetector(t, Rule{
+		Name: "ferry-fraud-burst", Type: TypeFerryFraudBurst, Enabled: true,
+		Severity: SeverityHigh, WindowRaw: "10m",
+		Params: map[string]any{"duplicate_presentation_threshold": 2, "verification_failure_threshold": 2},
+	})
+	store := state.NewMemoryStore()
+	ctx := context.Background()
+
+	// Verification failures without a trip id aggregate under the
+	// unattributed key instead of leaking into a real voyage.
+	for index, eventID := range []string{"u1", "u2"} {
+		env, obs := makeEvent(t, eventID, envelope.EventFerryVerificationFailed, "gate-9", fraudBundle("", "tkt-x", "gate-9"))
+		findings, err := detector.Evaluate(ctx, env, obs, store, now.Add(time.Duration(index)*time.Minute))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if index == 1 {
+			if len(findings) != 1 || findings[0].Indicator != unattributedTrip {
+				t.Fatalf("expected unattributed-voyage finding, got %+v", findings)
+			}
+		}
+	}
+}
+
+func TestColdChainBreachSLA(t *testing.T) {
+	detector := newSingleDetector(t, Rule{
+		Name: "coldchain-breach-sla", Type: TypeColdChainBreachSLA, Enabled: true,
+		Severity: SeverityHigh, WindowRaw: "10m",
+		Params: map[string]any{"sla_seconds": 60},
+	})
+	store := state.NewMemoryStore()
+	ctx := context.Background()
+
+	// Breach alert on cons-1, then resolving telemetry 30s later: inside the
+	// 60s SLA, no finding.
+	env, obs := makeEvent(t, "c1", envelope.EventColdChainBreachAlerted, "coldchain-detector", coldChainBundle("a-1", "cons-1"))
+	findings, err := detector.Evaluate(ctx, env, obs, store, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(findings) != 0 {
+		t.Fatalf("alert inside its SLA window must not fire: %+v", findings)
+	}
+	env, obs = makeEvent(t, "c2", envelope.EventColdChainTelemetryReceived, "gateway-1", coldChainBundle("", "cons-1"))
+	obs.At = now.Add(30 * time.Second)
+	findings, err = detector.Evaluate(ctx, env, obs, store, now.Add(30*time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(findings) != 0 {
+		t.Fatalf("alert resolved within the SLA must not fire: %+v", findings)
+	}
+
+	// Breach alert on cons-2 whose only resolving telemetry arrives 90s
+	// later: the 60s SLA was missed and the next evaluation fires.
+	env, obs = makeEvent(t, "c3", envelope.EventColdChainBreachAlerted, "coldchain-detector", coldChainBundle("a-2", "cons-2"))
+	obs.At = now
+	if _, err := detector.Evaluate(ctx, env, obs, store, now); err != nil {
+		t.Fatal(err)
+	}
+	env, obs = makeEvent(t, "c4", envelope.EventColdChainTelemetryReceived, "gateway-1", coldChainBundle("", "cons-2"))
+	obs.At = now.Add(90 * time.Second)
+	findings, err = detector.Evaluate(ctx, env, obs, store, now.Add(90*time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(findings) != 1 || findings[0].Indicator != "cons-2" || findings[0].IndicatorKind != "consignment" {
+		t.Fatalf("expected SLA-miss finding for cons-2, got %+v", findings)
+	}
+	if !strings.Contains(findings[0].Detail, "a-2") {
+		t.Fatalf("finding must name the breach alert: %+v", findings[0])
+	}
+
+	// cons-1's timely-resolved alert must stay silent even though cons-2 fired.
+	if strings.Contains(findings[0].Detail, "cons-1") {
+		t.Fatalf("resolved consignment must not be flagged: %+v", findings[0])
+	}
+}
+
+func TestRoleMixISRDualControlViolation(t *testing.T) {
+	detector := newRoleMix(t)
+	store := state.NewMemoryStore()
+	ctx := context.Background()
+
+	// One principal holding both ISR outcome-ledger dual-control roles on the
+	// same ledger scope defeats proposer != confirmer: violation.
+	for index, role := range []string{envelope.RoleISRLedgerProposer, envelope.RoleISRLedgerConfirmer} {
+		env, obs := makeEvent(t, fmt.Sprintf("isr%d", index), envelope.EventCVFFRoleAssigned, "p-isr", roleBundle("ledger-scope-1", "p-isr", role))
+		findings, err := detector.Evaluate(ctx, env, obs, store, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if index == 0 && len(findings) != 0 {
+			t.Fatalf("single ISR role must not fire: %+v", findings)
+		}
+		if index == 1 {
+			if len(findings) != 1 || findings[0].Indicator != "p-isr" {
+				t.Fatalf("expected ISR dual-control finding, got %+v", findings)
+			}
+		}
+	}
+
+	// Proposer plus an unrelated CVFF role on another scope does not fire.
+	env, obs := makeEvent(t, "isr2", envelope.EventCVFFRoleAssigned, "p-isr-2", roleBundle("ledger-scope-2", "p-isr-2", envelope.RoleISRLedgerProposer))
+	if _, err := detector.Evaluate(ctx, env, obs, store, now); err != nil {
+		t.Fatal(err)
+	}
+	env, obs = makeEvent(t, "isr3", envelope.EventCVFFRoleAssigned, "p-isr-2", roleBundle("ledger-scope-2", "p-isr-2", envelope.RoleNIMASAApprover))
+	findings, err := detector.Evaluate(ctx, env, obs, store, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// ISR proposer + CVFF approver are both critical, distinct roles on one
+	// scope: this fires by design (combined separation-of-duties set).
+	if len(findings) != 1 {
+		t.Fatalf("combined critical role set must fire, got %+v", findings)
+	}
+}
+
 func TestCrossWorkstreamCorrelation(t *testing.T) {
 	rule := Rule{
 		Name: "cross-workstream-correlation", Type: TypeCrossWorkstream, Enabled: true,
@@ -461,7 +673,7 @@ func TestLoadDefaultRuleDocument(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(detectors) != 4 || correlator == nil {
-		t.Fatalf("expected 4 detectors plus correlator, got %d detectors", len(detectors))
+	if len(detectors) != 6 || correlator == nil {
+		t.Fatalf("expected 6 detectors plus correlator, got %d detectors", len(detectors))
 	}
 }

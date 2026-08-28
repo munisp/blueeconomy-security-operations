@@ -14,6 +14,36 @@ const (
 	EventAuthLoginFailed     = "auth.login.failed"
 	EventLedgerCommitted     = "ledger.entry.committed"
 	EventCVFFLedgerCommitted = "cvff.ledger.committed"
+
+	// Ferry fraud telemetry (producer ferry-ticketing, topic
+	// ferries.ticketing.v1, classification CONFIDENTIAL). The internal
+	// outbox types are ferry.ticket.duplicate_presentation and
+	// ferry.ticket.verification_failed.
+	EventFerryDuplicatePresentation = "ferries.ticketing.ticket_duplicate_presentation.v1"
+	EventFerryVerificationFailed    = "ferries.ticketing.ticket_verification_failed.v1"
+
+	// Cold-chain telemetry (producer fisheries-traceability, topic
+	// coldchain.telemetry.v1). A breach alert must be followed by telemetry
+	// back inside the profile envelope within the platform breach-alert SLA.
+	EventColdChainBreachAlerted     = "coldchain.breach.alerted.v1"
+	EventColdChainTelemetryReceived = "coldchain.telemetry.received.v1"
+
+	// Maritime-intelligence ISR outcome-ledger commits (topic
+	// maritime.outcome.v1, dual-control confirmed entries).
+	EventISROutcomeIncidentVerified = "outcome.incident-verified"
+	EventISROutcomePremiumDelta     = "outcome.premium-delta"
+)
+
+// Fraud-signal kinds carried by FraudSignal.Kind.
+const (
+	FraudDuplicatePresentation = "duplicate_presentation"
+	FraudVerificationFailed    = "verification_failed"
+)
+
+// Cold-chain signal kinds carried by ColdChainSignal.Kind.
+const (
+	ColdChainBreachAlerted     = "breach_alerted"
+	ColdChainTelemetryReceived = "telemetry_received"
 )
 
 // RoleAssignment is one CVFF party role held by a principal on one credit
@@ -38,6 +68,24 @@ type AuthAttempt struct {
 	Success  bool
 }
 
+// FraudSignal is one ferry fraud-telemetry observation: a boarding artifact
+// verification failure or a duplicate ticket presentation. TripID identifies
+// the voyage and is the vessel/route aggregation key.
+type FraudSignal struct {
+	Kind        string // FraudDuplicatePresentation | FraudVerificationFailed
+	TripID      string
+	TicketID    string
+	PrincipalID string
+}
+
+// ColdChainSignal is one cold-chain observation: a breach alert, or a
+// telemetry point that can resolve an open alert for the same consignment.
+type ColdChainSignal struct {
+	Kind          string // ColdChainBreachAlerted | ColdChainTelemetryReceived
+	ConsignmentID string
+	AlertID       string // breach alerts only
+}
+
 // Observation is the normalized detector view of one envelope.
 type Observation struct {
 	EventID       string
@@ -51,6 +99,8 @@ type Observation struct {
 	Roles         []RoleAssignment
 	DataAccesses  []DataAccess
 	AuthAttempts  []AuthAttempt
+	FraudSignals  []FraudSignal
+	ColdChain     []ColdChainSignal
 }
 
 // practitionerRoleMirror mirrors the FHIR PractitionerRole fields the engine
@@ -141,8 +191,89 @@ func (e Envelope) Normalize(workstream string) (Observation, error) {
 				})
 			}
 		}
+		// Ferry fraud and cold-chain telemetry resources are flat domain
+		// payloads (no FHIR resourceType discriminator); they are keyed off
+		// the envelope event type instead.
+		switch e.EventType {
+		case EventFerryDuplicatePresentation, EventFerryVerificationFailed:
+			signal, err := normalizeFraudSignal(raw, e.EventType, e.Provenance.PrincipalID)
+			if err != nil {
+				return Observation{}, err
+			}
+			obs.FraudSignals = append(obs.FraudSignals, signal)
+		case EventColdChainBreachAlerted, EventColdChainTelemetryReceived:
+			signal, err := normalizeColdChainSignal(raw, e.EventType)
+			if err != nil {
+				return Observation{}, err
+			}
+			obs.ColdChain = append(obs.ColdChain, signal)
+		}
 	}
 	return obs, nil
+}
+
+// fraudResourceMirror mirrors the flat ferry fraud-telemetry payload emitted
+// by ferry-ticketing (internal/ticketing/boarding.go) inside the bundle entry.
+type fraudResourceMirror struct {
+	TicketID    string `json:"ticket_id"`
+	TripID      string `json:"trip_id"`
+	PrincipalID string `json:"principal_id"`
+	SubjectID   string `json:"subjectId"`
+}
+
+func normalizeFraudSignal(raw []byte, eventType, provenancePrincipal string) (FraudSignal, error) {
+	var mirror fraudResourceMirror
+	if err := json.Unmarshal(raw, &mirror); err != nil {
+		return FraudSignal{}, err
+	}
+	signal := FraudSignal{
+		TripID:      strings.TrimSpace(mirror.TripID),
+		TicketID:    strings.TrimSpace(mirror.TicketID),
+		PrincipalID: strings.TrimSpace(mirror.PrincipalID),
+	}
+	if signal.PrincipalID == "" {
+		signal.PrincipalID = provenancePrincipal
+	}
+	if signal.TicketID == "" {
+		signal.TicketID = strings.TrimSpace(mirror.SubjectID)
+	}
+	switch eventType {
+	case EventFerryDuplicatePresentation:
+		signal.Kind = FraudDuplicatePresentation
+	default:
+		signal.Kind = FraudVerificationFailed
+	}
+	return signal, nil
+}
+
+// coldChainResourceMirror mirrors the flat cold-chain payloads emitted by
+// fisheries-traceability (internal/coldchain/payload.go for breach alerts).
+type coldChainResourceMirror struct {
+	AlertID       string `json:"alert_id"`
+	ConsignmentID string `json:"consignment_id"`
+	SubjectID     string `json:"subjectId"`
+}
+
+func normalizeColdChainSignal(raw []byte, eventType string) (ColdChainSignal, error) {
+	var mirror coldChainResourceMirror
+	if err := json.Unmarshal(raw, &mirror); err != nil {
+		return ColdChainSignal{}, err
+	}
+	signal := ColdChainSignal{
+		AlertID:       strings.TrimSpace(mirror.AlertID),
+		ConsignmentID: strings.TrimSpace(mirror.ConsignmentID),
+	}
+	if signal.ConsignmentID == "" {
+		// The outbox envelope builder stamps the aggregate id as subjectId.
+		signal.ConsignmentID = strings.TrimSpace(mirror.SubjectID)
+	}
+	switch eventType {
+	case EventColdChainBreachAlerted:
+		signal.Kind = ColdChainBreachAlerted
+	default:
+		signal.Kind = ColdChainTelemetryReceived
+	}
+	return signal, nil
 }
 
 func normalizePractitionerRole(raw []byte, provenancePrincipal string) (RoleAssignment, bool, error) {

@@ -34,6 +34,31 @@ rules:
       applies_to:
         - ledger.entry.committed
         - cvff.ledger.committed
+        # Maritime-intelligence ISR outcome-ledger commits (topic
+        # maritime.outcome.v1, dual-control confirmed entries).
+        - outcome.incident-verified
+        - outcome.premium-delta
+  # Ferry fraud telemetry (ferry-ticketing, CONFIDENTIAL): duplicate
+  # boarding presentations and artifact verification failures, aggregated
+  # per voyage (vessel/route).
+  - name: ferry-fraud-burst
+    type: ferry-fraud-burst
+    enabled: true
+    severity: high
+    window: 10m
+    params:
+      duplicate_presentation_threshold: 3
+      verification_failure_threshold: 10
+  # Cold-chain breach resolution SLA (fisheries-traceability): a breach
+  # alert must see resolving telemetry for the same consignment within the
+  # 60s platform SLA.
+  - name: coldchain-breach-sla
+    type: coldchain-breach-sla
+    enabled: true
+    severity: high
+    window: 10m
+    params:
+      sla_seconds: 60
   - name: cross-workstream-correlation
     type: cross-workstream-correlation
     enabled: true

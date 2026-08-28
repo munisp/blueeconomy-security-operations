@@ -30,6 +30,8 @@ const (
 	TypeCredentialStuffing = "credential-stuffing"
 	TypeLedgerHashMismatch = "ledger-hash-mismatch"
 	TypeCrossWorkstream    = "cross-workstream-correlation"
+	TypeFerryFraudBurst    = "ferry-fraud-burst"
+	TypeColdChainBreachSLA = "coldchain-breach-sla"
 )
 
 // Document is the detection rule DSL root.
@@ -101,7 +103,8 @@ func (r *Rule) Validate() error {
 	switch r.Type {
 	case TypeCVFFRoleMix, TypeCrossWorkstream:
 		// Window required below.
-	case TypeBulkPIIAccess, TypeCredentialStuffing, TypeLedgerHashMismatch:
+	case TypeBulkPIIAccess, TypeCredentialStuffing, TypeLedgerHashMismatch,
+		TypeFerryFraudBurst, TypeColdChainBreachSLA:
 	default:
 		return fmt.Errorf("type %q is not an implemented detector", r.Type)
 	}

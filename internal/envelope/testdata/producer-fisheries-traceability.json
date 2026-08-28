@@ -1,0 +1,39 @@
+{
+  "envelopeVersion": "1.0",
+  "eventId": "breach-cons-0007-42",
+  "eventType": "coldchain.breach.alerted.v1",
+  "occurredAt": "2026-01-02T05:06:05Z",
+  "producer": "fisheries-traceability",
+  "correlationId": "breach-cons-0007-42",
+  "fhir": {
+    "resourceType": "Bundle",
+    "type": "message",
+    "entry": [
+      {
+        "resource": {
+          "alert_id": "breach-cons-0007-42",
+          "consignment_id": "cons-0007",
+          "detected_at": "2026-01-02T05:06:05Z",
+          "excursion_field": "temperature",
+          "excursion_started_at": "2026-01-02T05:05:20Z",
+          "internalEventType": "coldchain.breach.alerted",
+          "latency_ms": 800,
+          "observed": -12000,
+          "principal_id": "coldchain-detector",
+          "principal_role": "system",
+          "profile_code": "frozen-pelagics",
+          "subjectId": "cons-0007",
+          "threshold_max": -18000,
+          "threshold_min": -25000
+        }
+      }
+    ]
+  },
+  "provenance": {
+    "principalId": "coldchain-detector",
+    "principalRole": "system",
+    "signature": "b884009fd5654e494b26d903b409a5033fda1b9b73da431188e97fc08c23e568",
+    "ledgerCommitHash": ""
+  },
+  "classification": "INTERNAL"
+}

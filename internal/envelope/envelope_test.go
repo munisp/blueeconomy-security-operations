@@ -10,13 +10,13 @@ import (
 func validEnvelopeJSON(t *testing.T, bundle string) []byte {
 	t.Helper()
 	raw := `{
-  "envelopeVersion": "blueeconomy.event.v1",
+  "envelopeVersion": "1.0",
   "eventId": "evt-1",
   "eventType": "data.pii.read",
   "occurredAt": "2026-01-02T03:04:05Z",
   "producer": "cvff-api",
   "correlationId": "corr-1",
-  "bundle": ` + bundle + `,
+  "fhir": ` + bundle + `,
   "provenance": {
     "principalId": "p-1",
     "principalRole": "analyst",
@@ -46,10 +46,12 @@ func TestParseRejectsInvalidEnvelopes(t *testing.T) {
 		mutate func(string) string
 	}{
 		{"empty payload", func(_ string) string { return "" }},
-		{"bad version", func(s string) string { return strings.Replace(s, "blueeconomy.event.v1", "v9", 1) }},
+		{"bad version", func(s string) string {
+			return strings.Replace(s, `"envelopeVersion": "1.0"`, `"envelopeVersion": "9.9"`, 1)
+		}},
 		{"missing eventType", func(s string) string { return strings.Replace(s, `"eventType": "data.pii.read",`, "", 1) }},
 		{"missing principal", func(s string) string { return strings.Replace(s, `"principalId": "p-1",`, "", 1) }},
-		{"bad classification", func(s string) string { return strings.Replace(s, "CONFIDENTIAL", "PUBLIC", 1) }},
+		{"bad classification", func(s string) string { return strings.Replace(s, "CONFIDENTIAL", "UNRATED", 1) }},
 		{"unknown field", func(s string) string {
 			return strings.Replace(s, `"classification"`, `"extra": 1, "classification"`, 1)
 		}},
@@ -60,6 +62,52 @@ func TestParseRejectsInvalidEnvelopes(t *testing.T) {
 				t.Fatal("expected envelope to be rejected")
 			}
 		})
+	}
+}
+
+func TestParseAcceptsLegacyBundleKey(t *testing.T) {
+	raw := strings.Replace(string(validEnvelopeJSON(t, emptyBundle)), `"fhir":`, `"bundle":`, 1)
+	env, err := Parse([]byte(raw))
+	if err != nil {
+		t.Fatalf("legacy bundle key must be accepted as an alias: %v", err)
+	}
+	if len(env.Bundle) == 0 || len(env.LegacyBundle) != 0 {
+		t.Fatalf("legacy bundle must be folded into Bundle: %+v", env)
+	}
+	// Re-serialization must use the canonical fhir key only.
+	encoded, err := json.Marshal(env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(encoded), `"fhir"`) || strings.Contains(string(encoded), `"bundle"`) {
+		t.Fatalf("re-serialized envelope must carry only the fhir key: %s", encoded)
+	}
+}
+
+func TestParseRejectsAmbiguousBundleKeys(t *testing.T) {
+	raw := strings.Replace(string(validEnvelopeJSON(t, emptyBundle)),
+		`"fhir": `+emptyBundle+`,`, `"fhir": `+emptyBundle+`, "bundle": `+emptyBundle+`,`, 1)
+	if _, err := Parse([]byte(raw)); err == nil {
+		t.Fatal("envelope carrying both fhir and bundle keys must fail closed")
+	}
+}
+
+func TestParseAcceptsContractClassifications(t *testing.T) {
+	for _, classification := range []string{
+		ClassificationPublic, ClassificationInternal, ClassificationConfidential,
+		ClassificationRestricted, ClassificationFiduciarySegregated,
+	} {
+		raw := strings.Replace(string(validEnvelopeJSON(t, emptyBundle)), "CONFIDENTIAL", classification, 1)
+		if _, err := Parse([]byte(raw)); err != nil {
+			t.Fatalf("classification %s must be accepted: %v", classification, err)
+		}
+	}
+}
+
+func TestParseRejectsRetiredEnvelopeVersion(t *testing.T) {
+	raw := strings.Replace(string(validEnvelopeJSON(t, emptyBundle)), `"envelopeVersion": "1.0"`, `"envelopeVersion": "blueeconomy.event.v1"`, 1)
+	if _, err := Parse([]byte(raw)); err == nil {
+		t.Fatal("retired envelopeVersion must fail closed")
 	}
 }
 

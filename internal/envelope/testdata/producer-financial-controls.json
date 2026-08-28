@@ -1,0 +1,31 @@
+{
+  "envelopeVersion": "1.0",
+  "eventId": "evt-cvff-decision-0001",
+  "eventType": "cvff.disbursement.v1",
+  "occurredAt": "2026-01-02T04:05:06Z",
+  "producer": "financial-controls",
+  "correlationId": "evt-cvff-decision-0001",
+  "fhir": {
+    "resourceType": "Bundle",
+    "type": "message",
+    "entry": [
+      {
+        "resource": {
+          "application_id": "cvff-app-0042",
+          "decision": "APPROVED",
+          "internalEventType": "cvff.decision.recorded",
+          "maker": "officer-id-7",
+          "role": "nimasa-approver",
+          "subjectId": "cvff-app-0042"
+        }
+      }
+    ]
+  },
+  "provenance": {
+    "principalId": "officer-id-7",
+    "principalRole": "nimasa-approver",
+    "signature": "b4b5b1b60775c3a522572cc82080463de2e06c85be4c91c5145b0f50be24c247",
+    "ledgerCommitHash": "cvff-app-0042"
+  },
+  "classification": "FIDUCIARY_SEGREGATED"
+}

@@ -1,0 +1,45 @@
+{
+  "envelopeVersion": "1.0",
+  "eventId": "810b95c3-716b-41e1-ae25-e892ea1a3d30",
+  "eventType": "ports.ecallup.truck_booking.created.v1",
+  "occurredAt": "2026-01-02T06:07:08Z",
+  "producer": "s1-port-interoperability",
+  "correlationId": "corr-booking-100",
+  "classification": "INTERNAL",
+  "fhir": {
+    "resourceType": "Bundle",
+    "type": "message",
+    "timestamp": "2026-01-02T06:07:08Z",
+    "entry": [
+      {
+        "fullUrl": "urn:uuid:14353b1d-ad1b-4539-91d7-1fbe7208854c",
+        "resource": {
+          "resourceType": "Basic",
+          "id": "booking-100",
+          "code": {
+            "text": "ports.ecallup.truck_booking.created.v1"
+          },
+          "extension": [
+            {
+              "url": "https://blueeconomy.gov.ng/fhir/StructureDefinition/domain-payload",
+              "valueString": "{\"truck_plate\":\"LAG-442-XD\",\"container_iso\":\"MSKU1234567\"}"
+            },
+            {
+              "url": "https://blueeconomy.gov.ng/fhir/StructureDefinition/slot",
+              "valueString": "2026-01-02T06:00:00Z"
+            },
+            {
+              "url": "https://blueeconomy.gov.ng/fhir/StructureDefinition/terminal",
+              "valueString": "apapa"
+            }
+          ]
+        }
+      }
+    ]
+  },
+  "provenance": {
+    "principalId": "svc-port-api",
+    "principalRole": "port-operator",
+    "signatureSha256": "sha256:09ee717d830c803cfcfac1c6f101baaf77427571efb4ad7b21fbf0e91a4f492a"
+  }
+}

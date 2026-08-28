@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -18,7 +19,7 @@ type Finding struct {
 	Type          string
 	Severity      string
 	Indicator     string // value shared with cross-workstream correlation
-	IndicatorKind string // principal | source | application | ledger
+	IndicatorKind string // principal | source | application | ledger | trip | consignment
 	Detail        string
 }
 
@@ -60,6 +61,24 @@ func BuildDetectors(document Document) ([]Detector, *Correlator, error) {
 				return nil, nil, err
 			}
 			detectors = append(detectors, &ledgerHashDetector{rule: rule, appliesTo: stringSet(appliesTo)})
+		case TypeFerryFraudBurst:
+			duplicateThreshold, err := rule.IntParam("duplicate_presentation_threshold")
+			if err != nil {
+				return nil, nil, err
+			}
+			verificationThreshold, err := rule.IntParam("verification_failure_threshold")
+			if err != nil {
+				return nil, nil, err
+			}
+			detectors = append(detectors, &ferryFraudDetector{
+				rule: rule, duplicateThreshold: duplicateThreshold, verificationThreshold: verificationThreshold,
+			})
+		case TypeColdChainBreachSLA:
+			slaSeconds, err := rule.IntParam("sla_seconds")
+			if err != nil {
+				return nil, nil, err
+			}
+			detectors = append(detectors, &coldChainSLADetector{rule: rule, sla: time.Duration(slaSeconds) * time.Second})
 		case TypeCrossWorkstream:
 			if correlator != nil {
 				return nil, nil, fmt.Errorf("rule document declares more than one %s rule", TypeCrossWorkstream)
@@ -79,8 +98,12 @@ func BuildDetectors(document Document) ([]Detector, *Correlator, error) {
 	return detectors, correlator, nil
 }
 
+// criticalRoleSet unions the CVFF separation-of-duties roles with the ISR
+// outcome-ledger dual-control roles (proposer/confirmer): one principal
+// holding any two distinct roles from the combined set on one scope is a
+// violation.
 func criticalRoleSet() map[string]struct{} {
-	return stringSet(envelope.CriticalCVFFRoles())
+	return stringSet(append(envelope.CriticalCVFFRoles(), envelope.CriticalISRLedgerRoles()...))
 }
 
 func stringSet(values []string) map[string]struct{} {
@@ -91,8 +114,9 @@ func stringSet(values []string) map[string]struct{} {
 	return set
 }
 
-// roleMixDetector flags a principal holding two or more distinct critical CVFF
-// party roles on a single credit application (separation-of-duties violation).
+// roleMixDetector flags a principal holding two or more distinct critical
+// separation-of-duties roles — CVFF party roles or the ISR outcome-ledger
+// proposer/confirmer pair — on a single credit application or ledger scope.
 type roleMixDetector struct {
 	rule     Rule
 	critical map[string]struct{}
@@ -149,7 +173,7 @@ func (d *roleMixDetector) Evaluate(ctx context.Context, _ envelope.Envelope, obs
 				Severity:      d.rule.Severity,
 				Indicator:     principal,
 				IndicatorKind: "principal",
-				Detail: fmt.Sprintf("principal %s holds %d distinct critical CVFF party roles (%s) on credit application %s",
+				Detail: fmt.Sprintf("principal %s holds %d distinct critical separation-of-duties roles (%s) on scope %s",
 					principal, len(held), strings.Join(held, ", "), applicationID),
 			})
 		}
@@ -292,6 +316,185 @@ func (d *ledgerHashDetector) Evaluate(_ context.Context, env envelope.Envelope, 
 		return fail(fmt.Sprintf("ledger commit hash %s does not match recomputed bundle hash %s", committed, actual))
 	}
 	return nil, nil
+}
+
+// ferryFraudDetector flags ferry fraud-telemetry bursts: duplicate boarding
+// presentations or artifact verification failures at or above the configured
+// per-voyage (vessel/route) thresholds inside the sliding window.
+type ferryFraudDetector struct {
+	rule                  Rule
+	duplicateThreshold    int
+	verificationThreshold int
+}
+
+func (d *ferryFraudDetector) Rule() Rule { return d.rule }
+
+// unattributedTrip keys fraud signals that carry no voyage identifier without
+// merging them into a real voyage's count.
+const unattributedTrip = "unattributed"
+
+func (d *ferryFraudDetector) Evaluate(ctx context.Context, _ envelope.Envelope, obs envelope.Observation, store state.Store, now time.Time) ([]Finding, error) {
+	keys := make(map[string]struct{})
+	for _, signal := range obs.FraudSignals {
+		trip := signal.TripID
+		if trip == "" {
+			trip = unattributedTrip
+		}
+		key := signal.Kind + "|" + trip
+		member := signal.TicketID
+		if member == "" {
+			member = obs.EventID
+		}
+		if err := store.Record(ctx, state.Event{
+			Rule: d.rule.Name, Key: key, Member: member,
+			EventID: obs.EventID, OccurredAt: obs.At,
+		}); err != nil {
+			return nil, err
+		}
+		keys[key] = struct{}{}
+	}
+	since := now.Add(-d.rule.Window)
+	var findings []Finding
+	for key := range keys {
+		kind, trip, _ := strings.Cut(key, "|")
+		threshold := d.verificationThreshold
+		if kind == envelope.FraudDuplicatePresentation {
+			threshold = d.duplicateThreshold
+		}
+		count, err := store.Count(ctx, d.rule.Name, key, since)
+		if err != nil {
+			return nil, err
+		}
+		if count < threshold {
+			continue
+		}
+		findings = append(findings, Finding{
+			Rule:          d.rule.Name,
+			Type:          d.rule.Type,
+			Severity:      d.rule.Severity,
+			Indicator:     trip,
+			IndicatorKind: "trip",
+			Detail: fmt.Sprintf("voyage %s recorded %d %s events within %s (threshold %d)",
+				trip, count, kind, d.rule.Window, threshold),
+		})
+	}
+	return findings, nil
+}
+
+// coldChainSLADetector flags cold-chain breach alerts that had no resolving
+// telemetry point (a reading back inside the profile envelope, event type
+// coldchain.telemetry.received.v1) for the same consignment within the
+// platform breach-resolution SLA.
+type coldChainSLADetector struct {
+	rule Rule
+	sla  time.Duration
+}
+
+func (d *coldChainSLADetector) Rule() Rule { return d.rule }
+
+// Member encodings in the window state, keyed by consignment: breach alerts
+// record "A|<alert id>|<occurredAt unix nano>", resolving telemetry records
+// "R|<occurredAt unix nano>".
+func coldChainAlertMember(alertID string, at time.Time) string {
+	return "A|" + alertID + "|" + strconv.FormatInt(at.UnixNano(), 10)
+}
+
+func coldChainResolutionMember(at time.Time) string {
+	return "R|" + strconv.FormatInt(at.UnixNano(), 10)
+}
+
+func (d *coldChainSLADetector) Evaluate(ctx context.Context, _ envelope.Envelope, obs envelope.Observation, store state.Store, now time.Time) ([]Finding, error) {
+	consignments := make(map[string]struct{})
+	for _, signal := range obs.ColdChain {
+		if signal.ConsignmentID == "" {
+			continue
+		}
+		var member string
+		if signal.Kind == envelope.ColdChainBreachAlerted {
+			alertID := signal.AlertID
+			if alertID == "" {
+				alertID = obs.EventID
+			}
+			member = coldChainAlertMember(alertID, obs.At)
+		} else {
+			member = coldChainResolutionMember(obs.At)
+		}
+		if err := store.Record(ctx, state.Event{
+			Rule: d.rule.Name, Key: signal.ConsignmentID, Member: member,
+			EventID: obs.EventID, OccurredAt: obs.At,
+		}); err != nil {
+			return nil, err
+		}
+		consignments[signal.ConsignmentID] = struct{}{}
+	}
+	since := now.Add(-d.rule.Window)
+	var findings []Finding
+	for consignment := range consignments {
+		members, err := store.Members(ctx, d.rule.Name, consignment, since)
+		if err != nil {
+			return nil, err
+		}
+		var alerts []struct {
+			id string
+			at time.Time
+		}
+		var resolutions []time.Time
+		for _, member := range members {
+			parts := strings.Split(member, "|")
+			switch parts[0] {
+			case "A":
+				if len(parts) != 3 {
+					continue
+				}
+				nanos, err := strconv.ParseInt(parts[2], 10, 64)
+				if err != nil {
+					continue
+				}
+				alerts = append(alerts, struct {
+					id string
+					at time.Time
+				}{parts[1], time.Unix(0, nanos).UTC()})
+			case "R":
+				if len(parts) != 2 {
+					continue
+				}
+				nanos, err := strconv.ParseInt(parts[1], 10, 64)
+				if err != nil {
+					continue
+				}
+				resolutions = append(resolutions, time.Unix(0, nanos).UTC())
+			}
+		}
+		for _, alert := range alerts {
+			if now.Sub(alert.at) <= d.sla {
+				// The SLA deadline has not passed yet; keep watching.
+				continue
+			}
+			resolvedInTime := false
+			for _, resolution := range resolutions {
+				if resolution.Before(alert.at) {
+					continue
+				}
+				if resolution.Sub(alert.at) <= d.sla {
+					resolvedInTime = true
+					break
+				}
+			}
+			if resolvedInTime {
+				continue
+			}
+			findings = append(findings, Finding{
+				Rule:          d.rule.Name,
+				Type:          d.rule.Type,
+				Severity:      d.rule.Severity,
+				Indicator:     consignment,
+				IndicatorKind: "consignment",
+				Detail: fmt.Sprintf("cold-chain breach alert %s on consignment %s had no resolving telemetry within the %s SLA",
+					alert.id, consignment, d.sla),
+			})
+		}
+	}
+	return findings, nil
 }
 
 // Correlator escalates when one indicator is flagged on at least

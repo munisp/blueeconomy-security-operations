@@ -18,3 +18,22 @@ jobs:
           test -s keycloak/role-model.yaml
           test -s opencti/intelligence-action-policy.yaml
           test -s wazuh/detection-engineering-lifecycle.md
+  build-and-test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - name: Build
+        run: go build ./...
+      - name: Vet
+        run: go vet ./...
+      - name: Test
+        run: go test ./...
+      - name: Validate detection rule document (fail-closed load)
+        # TestLoadDefaultRuleDocument runs rules.Load over
+        # rules/detection-rules.yaml and builds every declared detector;
+        # unknown types, malformed windows and missing thresholds fail closed.
+        run: go test ./internal/rules/ -run TestLoadDefaultRuleDocument -count=1 -v
