@@ -25,6 +25,7 @@ const (
 	EnvTopics     = "BESEC_KAFKA_TOPICS"        // comma-separated topic list
 	EnvGroupID    = "BESEC_KAFKA_GROUP_ID"      // consumer group
 	EnvAlertTopic = "BESEC_KAFKA_ALERT_TOPIC"   // alert egress topic (default security.alerts.v1)
+	EnvDLQTopic   = "BESEC_KAFKA_DLQ_TOPIC"     // dead-letter topic for malformed well-signed events (required)
 	EnvSASLUser   = "BESEC_KAFKA_SASL_USERNAME" // optional SASL/PLAIN username
 	EnvSASLPass   = "BESEC_KAFKA_SASL_PASSWORD" // optional SASL/PLAIN password
 	EnvTLS        = "BESEC_KAFKA_TLS"           // "true" enables TLS
@@ -36,6 +37,7 @@ type Config struct {
 	Topics     []string
 	GroupID    string
 	AlertTopic string
+	DLQTopic   string
 	UseTLS     bool
 	// UseSASL reports whether credentials were supplied. The secret values
 	// never leave this package.
@@ -61,6 +63,12 @@ func ConfigFromEnv() (Config, error) {
 	if alertTopic == "" {
 		alertTopic = "security.alerts.v1"
 	}
+	// Fail-closed: malformed-but-well-signed events must have an explicit
+	// dead-letter route; without one the engine would have to drop them.
+	dlqTopic := strings.TrimSpace(os.Getenv(EnvDLQTopic))
+	if dlqTopic == "" {
+		return Config{}, fmt.Errorf("%s is required; malformed well-signed events need an explicit dead-letter topic", EnvDLQTopic)
+	}
 	// Empty values are treated as unset; exactly one non-empty value is a
 	// configuration error.
 	username := strings.TrimSpace(os.Getenv(EnvSASLUser))
@@ -74,6 +82,7 @@ func ConfigFromEnv() (Config, error) {
 		Topics:     topics,
 		GroupID:    groupID,
 		AlertTopic: alertTopic,
+		DLQTopic:   dlqTopic,
 		UseTLS:     strings.EqualFold(strings.TrimSpace(os.Getenv(EnvTLS)), "true"),
 		UseSASL:    useSASL,
 	}, nil

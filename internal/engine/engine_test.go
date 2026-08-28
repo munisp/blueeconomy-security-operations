@@ -2,6 +2,8 @@ package engine
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,9 +16,46 @@ import (
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 
 	"github.com/munisp/blueeconomy-security-operations/internal/alert"
+	"github.com/munisp/blueeconomy-security-operations/internal/provenance"
 	"github.com/munisp/blueeconomy-security-operations/internal/rules"
 	"github.com/munisp/blueeconomy-security-operations/internal/state"
 )
+
+// testProvenanceSigner returns the shared throwaway signer every engine test
+// envelope is sealed with; testEngine installs the matching key directory.
+// Construction cannot fail (deterministic valid key material).
+func testProvenanceSigner() *provenance.Signer {
+	seed := sha256.Sum256([]byte("security-operations-engine-test-provenance-key"))
+	signer, err := provenance.NewSigner("cvff-api-1", ed25519.NewKeyFromSeed(seed[:]))
+	if err != nil {
+		panic(err)
+	}
+	return signer
+}
+
+// signRawEnvelope seals one raw envelope document with the fleet provenance
+// scheme so the engine's signature gate accepts it.
+func signRawEnvelope(t *testing.T, signer *provenance.Signer, raw string) []byte {
+	t.Helper()
+	payload, _, err := provenance.SignedPayload([]byte(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	signature, err := signer.Sign(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var document map[string]any
+	if err := json.Unmarshal([]byte(raw), &document); err != nil {
+		t.Fatal(err)
+	}
+	document["provenance"].(map[string]any)["signature"] = signature
+	sealed, err := json.Marshal(document)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return sealed
+}
 
 var testNow = time.Date(2026, 1, 2, 12, 0, 0, 0, time.UTC)
 
@@ -52,6 +91,11 @@ func testEngine(store state.Store, publisher Publisher) *Engine {
 	if err != nil {
 		panic(err)
 	}
+	signer := testProvenanceSigner()
+	verifier, err := provenance.ParseDirectory([]byte(fmt.Sprintf(`{%q:%q}`, signer.KeyID(), signer.PublicKey())))
+	if err != nil {
+		panic(err)
+	}
 	return &Engine{
 		Detectors:  detectors,
 		Correlator: correlator,
@@ -60,6 +104,9 @@ func testEngine(store state.Store, publisher Publisher) *Engine {
 		Logger:     slog.New(slog.NewJSONHandler(io.Discard, nil)),
 		Retention:  time.Hour,
 		Now:        func() time.Time { return testNow },
+		Verifier:   verifier,
+		DLQTopic:   "security.dlq.v1",
+		Counters:   &IngestCounters{},
 	}
 }
 
@@ -80,7 +127,7 @@ func piiEvent(t *testing.T, eventID, principal string, subjects ...string) Messa
 	  "provenance": {"principalId": %q, "principalRole": "analyst", "signature": "c2ln", "ledgerCommitHash": ""},
 	  "classification": "CONFIDENTIAL"
 	}`, eventID, testNow.Format(time.RFC3339), entries, principal)
-	return Message{Topic: "cvff.applications", Key: eventID, Value: []byte(raw)}
+	return Message{Topic: "cvff.applications", Key: eventID, Value: signRawEnvelope(t, testProvenanceSigner(), raw)}
 }
 
 // TestProcessEventCreatesDetectionSpan proves the engine traces each consumed

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"go.opentelemetry.io/otel"
@@ -18,9 +19,20 @@ import (
 
 	"github.com/munisp/blueeconomy-security-operations/internal/alert"
 	"github.com/munisp/blueeconomy-security-operations/internal/envelope"
+	"github.com/munisp/blueeconomy-security-operations/internal/provenance"
 	"github.com/munisp/blueeconomy-security-operations/internal/rules"
 	"github.com/munisp/blueeconomy-security-operations/internal/state"
 )
+
+// IngestCounters records ingest-enforcement outcomes. The signature
+// rejection counter backs the secops.signature_rejections metric; the dead
+// letter counter backs secops.dlq_events. Both are plain atomics so the
+// engine never depends on a metrics backend; the telemetry pipeline exports
+// them as observable gauges.
+type IngestCounters struct {
+	SignatureRejections atomic.Int64
+	DeadLetters         atomic.Int64
+}
 
 // Message is one consumed transport record. Value holds the raw envelope;
 // Topic identifies the workstream.
@@ -63,23 +75,60 @@ type Engine struct {
 	// older than Retention after each processed event.
 	Retention time.Duration
 	Now       func() time.Time // injectable clock for tests
+	// Verifier is the fail-closed provenance gate: every consumed envelope
+	// must carry a valid fleet provenance signature (JWS EdDSA over the
+	// JCS-canonicalized envelope) from a known producer key. A nil Verifier
+	// is a configuration defect and rejects every event.
+	Verifier *provenance.Directory
+	// DLQTopic receives malformed-but-well-signed events. It must be
+	// configured; a malformed event with no DLQ route is an error (never a
+	// silent drop), so the consumer does not commit and the event is
+	// redelivered.
+	DLQTopic string
+	// Counters records signature rejections and dead-lettered events.
+	// Nil installs a zero-valued counter set.
+	Counters *IngestCounters
+}
+
+// counters resolves the ingest counter set, defaulting to a throwaway set.
+func (e *Engine) counters() *IngestCounters {
+	if e.Counters != nil {
+		return e.Counters
+	}
+	return &IngestCounters{}
 }
 
 // ProcessEvent evaluates one raw message end to end and publishes any alerts.
-// Malformed envelopes are logged and skipped (they are producer defects, not
-// engine failures); storage or egress failures are returned to the caller so
-// the consumer does not commit and the event is redelivered.
+// Provenance is enforced first: an event without a valid fleet signature from
+// a known producer key is rejected (secops.signature_rejections metric plus a
+// structured log; no processing, no silent drop). A malformed envelope whose
+// signature does verify is routed to the DLQ topic (secops.dlq_events);
+// without a configured DLQ route the event is an error so the consumer does
+// not commit. Storage or egress failures are returned to the caller so the
+// consumer does not commit and the event is redelivered.
 func (e *Engine) ProcessEvent(ctx context.Context, message Message) (int, error) {
 	ctx, span := e.tracer().Start(ctx, "detection-engine.process_event",
 		trace.WithSpanKind(trace.SpanKindConsumer),
 		trace.WithAttributes(attribute.String("messaging.kafka.topic", message.Topic)))
 	defer span.End()
 	now := e.now()
+	if e.Verifier == nil {
+		e.counters().SignatureRejections.Add(1)
+		e.logger().Error("rejected event envelope: provenance verifier is not configured (fail-closed)",
+			"topic", message.Topic, "key", message.Key, "reason", "verifier_not_configured")
+		return 0, nil
+	}
+	if err := e.Verifier.VerifyEnvelope(message.Value); err != nil {
+		reason := signatureRejectionReason(err)
+		e.counters().SignatureRejections.Add(1)
+		e.logger().Warn("rejected event envelope: provenance signature verification failed",
+			"topic", message.Topic, "key", message.Key, "reason", reason, "error", err.Error())
+		span.SetAttributes(attribute.String("detection.signature_rejection", reason))
+		return 0, nil
+	}
 	env, err := envelope.Parse(message.Value)
 	if err != nil {
-		e.logger().Warn("rejected malformed event envelope",
-			"topic", message.Topic, "key", message.Key, "error", err.Error())
-		return 0, nil
+		return e.deadLetter(ctx, message, "malformed_envelope", err)
 	}
 	workstream := workstreamOf(message.Topic)
 	span.SetAttributes(
@@ -88,9 +137,7 @@ func (e *Engine) ProcessEvent(ctx context.Context, message Message) (int, error)
 	)
 	obs, err := env.Normalize(workstream)
 	if err != nil {
-		e.logger().Warn("rejected event with malformed fhir bundle",
-			"topic", message.Topic, "eventId", env.EventID, "error", err.Error())
-		return 0, nil
+		return e.deadLetter(ctx, message, "malformed_bundle", err)
 	}
 
 	var findings []rules.Finding
@@ -165,6 +212,41 @@ func (e *Engine) Run(ctx context.Context, consumer Consumer) error {
 		if err := consumer.Commit(ctx, message); err != nil {
 			return fmt.Errorf("commit event offset: %w", err)
 		}
+	}
+}
+
+// deadLetter routes one malformed-but-well-signed event to the DLQ topic.
+// The event is never silently dropped: without a configured DLQ route, or
+// when the DLQ publish fails, an error is returned so the consumer does not
+// commit and the event is redelivered.
+func (e *Engine) deadLetter(ctx context.Context, message Message, reason string, cause error) (int, error) {
+	if strings.TrimSpace(e.DLQTopic) == "" {
+		return 0, fmt.Errorf("DLQ topic is not configured; refusing to silently drop malformed event on %s (key %s): %w", message.Topic, message.Key, cause)
+	}
+	if err := e.Publisher.Publish(ctx, e.DLQTopic, message.Key, message.Value); err != nil {
+		return 0, fmt.Errorf("publish malformed event to DLQ topic %s: %w", e.DLQTopic, err)
+	}
+	e.counters().DeadLetters.Add(1)
+	e.logger().Warn("routed malformed well-signed event to DLQ",
+		"topic", message.Topic, "key", message.Key, "dlqTopic", e.DLQTopic,
+		"reason", reason, "error", cause.Error())
+	return 0, nil
+}
+
+// signatureRejectionReason maps a provenance verification failure onto the
+// stable reason labels carried by the secops.signature_rejections metric.
+func signatureRejectionReason(err error) string {
+	switch message := err.Error(); {
+	case strings.Contains(message, "unknown provenance key id"):
+		return "unknown_kid"
+	case strings.Contains(message, "signature verification failed"):
+		return "invalid_signature"
+	case strings.Contains(message, "signature is missing"):
+		return "missing_signature"
+	case strings.Contains(message, "JWS"):
+		return "malformed_jws"
+	default:
+		return "unverifiable_envelope"
 	}
 }
 

@@ -30,6 +30,8 @@ import (
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/trace"
 	"go.opentelemetry.io/otel/trace/noop"
+
+	"github.com/munisp/blueeconomy-security-operations/internal/engine"
 )
 
 // Config is the validated telemetry configuration. Enabled is false when no
@@ -190,6 +192,33 @@ func (telemetry *Telemetry) Tracer() trace.Tracer {
 // MetricsHandler serves the Prometheus scrape endpoint.
 func (telemetry *Telemetry) MetricsHandler() http.Handler {
 	return telemetry.metricsHandler
+}
+
+// RegisterIngestCounters exports the engine ingest-enforcement counters as
+// observable Prometheus gauges (secops_signature_rejections and
+// secops_dlq_events on the /metrics endpoint).
+func (telemetry *Telemetry) RegisterIngestCounters(counters *engine.IngestCounters) error {
+	if counters == nil {
+		return errors.New("ingest counters are required")
+	}
+	meter := telemetry.meterProvider.Meter("blueeconomy-security-operations")
+	if _, err := meter.Int64ObservableGauge("secops.signature_rejections",
+		metric.WithDescription("Envelopes rejected by fail-closed provenance signature verification"),
+		metric.WithInt64Callback(func(_ context.Context, observer metric.Int64Observer) error {
+			observer.Observe(counters.SignatureRejections.Load())
+			return nil
+		})); err != nil {
+		return fmt.Errorf("create signature rejection gauge: %w", err)
+	}
+	if _, err := meter.Int64ObservableGauge("secops.dlq_events",
+		metric.WithDescription("Malformed well-signed events routed to the dead-letter topic"),
+		metric.WithInt64Callback(func(_ context.Context, observer metric.Int64Observer) error {
+			observer.Observe(counters.DeadLetters.Load())
+			return nil
+		})); err != nil {
+		return fmt.Errorf("create dead-letter gauge: %w", err)
+	}
+	return nil
 }
 
 // Shutdown flushes and stops both providers.

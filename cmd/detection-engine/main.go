@@ -21,6 +21,7 @@ import (
 
 	"github.com/munisp/blueeconomy-security-operations/internal/engine"
 	"github.com/munisp/blueeconomy-security-operations/internal/kafkax"
+	"github.com/munisp/blueeconomy-security-operations/internal/provenance"
 	"github.com/munisp/blueeconomy-security-operations/internal/rules"
 	"github.com/munisp/blueeconomy-security-operations/internal/state"
 	"github.com/munisp/blueeconomy-security-operations/internal/telemetry"
@@ -81,6 +82,14 @@ func run(rulesPath string, logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	// Fail-closed: the engine cryptographically verifies the provenance
+	// signature of every consumed envelope. Without the producer public-key
+	// directory (KEY_DIRECTORY_PATH) the process refuses to start.
+	verifier, err := provenance.LoadDirectoryFromEnv()
+	if err != nil {
+		return fmt.Errorf("load provenance key directory: %w", err)
+	}
+	logger.Info("provenance key directory loaded", "keyIds", verifier.KeyIDs())
 	consumer, err := kafkax.NewConsumer(transport)
 	if err != nil {
 		return err
@@ -127,6 +136,10 @@ func run(rulesPath string, logger *slog.Logger) error {
 	}
 	serveOperationalEndpoints(ctx, store, pipeline, logger)
 
+	ingestCounters := &engine.IngestCounters{}
+	if err := pipeline.RegisterIngestCounters(ingestCounters); err != nil {
+		return fmt.Errorf("register ingest counters: %w", err)
+	}
 	detection := &engine.Engine{
 		Detectors:  detectors,
 		Correlator: correlator,
@@ -135,6 +148,9 @@ func run(rulesPath string, logger *slog.Logger) error {
 		Logger:     logger,
 		Retention:  retention,
 		Tracer:     pipeline.Tracer(),
+		Verifier:   verifier,
+		DLQTopic:   transport.DLQTopic,
+		Counters:   ingestCounters,
 	}
 	return detection.Run(ctx, consumer)
 }

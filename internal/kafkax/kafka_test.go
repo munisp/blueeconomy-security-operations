@@ -19,6 +19,11 @@ func TestConfigFromEnvFailsClosed(t *testing.T) {
 	if _, err := ConfigFromEnv(); err == nil {
 		t.Fatal("expected missing group id to fail closed")
 	}
+	t.Setenv(EnvGroupID, "detection-engine")
+	t.Setenv(EnvDLQTopic, "")
+	if _, err := ConfigFromEnv(); err == nil {
+		t.Fatal("expected missing DLQ topic to fail closed")
+	}
 }
 
 func TestConfigFromEnvValid(t *testing.T) {
@@ -26,6 +31,7 @@ func TestConfigFromEnvValid(t *testing.T) {
 	t.Setenv(EnvTopics, "ports.operations, cvff.applications")
 	t.Setenv(EnvGroupID, "detection-engine")
 	t.Setenv(EnvAlertTopic, "")
+	t.Setenv(EnvDLQTopic, "security.dlq.v1")
 	t.Setenv(EnvTLS, "true")
 	t.Setenv(EnvSASLUser, "")
 	t.Setenv(EnvSASLPass, "")
@@ -39,6 +45,9 @@ func TestConfigFromEnvValid(t *testing.T) {
 	if config.AlertTopic != "security.alerts.v1" {
 		t.Fatalf("alert topic = %q", config.AlertTopic)
 	}
+	if config.DLQTopic != "security.dlq.v1" {
+		t.Fatalf("dlq topic = %q", config.DLQTopic)
+	}
 	if !config.UseTLS || config.UseSASL {
 		t.Fatalf("unexpected transport flags: %+v", config)
 	}
@@ -48,6 +57,7 @@ func TestConfigFromEnvRejectsPartialSASL(t *testing.T) {
 	t.Setenv(EnvBrokers, "kafka-1.example.test:9093")
 	t.Setenv(EnvTopics, "cvff.applications")
 	t.Setenv(EnvGroupID, "detection-engine")
+	t.Setenv(EnvDLQTopic, "security.dlq.v1")
 	t.Setenv(EnvSASLUser, "engine")
 	t.Setenv(EnvSASLPass, "")
 	if _, err := ConfigFromEnv(); err == nil {
