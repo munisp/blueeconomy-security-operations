@@ -18,6 +18,8 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 )
 
 // Environment variables consumed by the bridge. There are no defaults and no
@@ -106,7 +108,10 @@ func NewClient(baseURL, token string, timeout time.Duration) (*Client, error) {
 	return &Client{
 		baseURL: strings.TrimSuffix(baseURL, "/"),
 		token:   token,
-		http:    &http.Client{Timeout: timeout},
+		// otelhttp traces every GraphQL call as a client span and injects
+		// the W3C traceparent; with the no-op global provider (telemetry
+		// disabled) the transport is a pass-through.
+		http: &http.Client{Transport: otelhttp.NewTransport(http.DefaultTransport), Timeout: timeout},
 	}, nil
 }
 

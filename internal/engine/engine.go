@@ -15,6 +15,7 @@ import (
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/munisp/blueeconomy-security-operations/internal/alert"
@@ -40,6 +41,11 @@ type Message struct {
 	Topic string
 	Key   string
 	Value []byte
+	// Headers carries the transport message headers (Kafka record headers),
+	// including the W3C traceparent/baggage injected by the producer. The
+	// engine extracts them so the detection span continues the producer's
+	// trace; header-less records simply start a new trace.
+	Headers map[string]string
 	// Raw is an opaque transport handle (e.g. the broker record) used by the
 	// consumer implementation to commit; the engine never inspects it.
 	Raw any
@@ -107,6 +113,12 @@ func (e *Engine) counters() *IngestCounters {
 // not commit. Storage or egress failures are returned to the caller so the
 // consumer does not commit and the event is redelivered.
 func (e *Engine) ProcessEvent(ctx context.Context, message Message) (int, error) {
+	// Continue the producer's trace across the async boundary. Messages
+	// without trace headers yield ctx unchanged, so uninstrumented producers
+	// never break the consume loop.
+	if len(message.Headers) > 0 {
+		ctx = otel.GetTextMapPropagator().Extract(ctx, propagation.MapCarrier(message.Headers))
+	}
 	ctx, span := e.tracer().Start(ctx, "detection-engine.process_event",
 		trace.WithSpanKind(trace.SpanKindConsumer),
 		trace.WithAttributes(attribute.String("messaging.kafka.topic", message.Topic)))

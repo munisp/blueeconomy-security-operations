@@ -182,7 +182,9 @@ func serveOperationalEndpoints(ctx context.Context, store *state.PostgresStore, 
 		_, _ = response.Write([]byte(`{"status":"ready"}`))
 	})
 	mux.Handle("GET /metrics", pipeline.MetricsHandler())
-	server := &http.Server{Addr: address, Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	// The operational listener is traced/metered like every other HTTP
+	// surface (route-pattern labels keep cardinality bounded).
+	server := &http.Server{Addr: address, Handler: pipeline.Middleware(mux), ReadHeaderTimeout: 5 * time.Second}
 	go func() {
 		<-ctx.Done()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

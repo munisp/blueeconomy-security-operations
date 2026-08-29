@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/propagation"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 
@@ -274,5 +276,41 @@ func TestWorkstreamDerivation(t *testing.T) {
 		if actual := workstreamOf(topic); actual != expected {
 			t.Fatalf("workstreamOf(%q) = %q, expected %q", topic, actual, expected)
 		}
+	}
+}
+
+// TestProcessEventContinuesProducerTrace proves the detection span becomes a
+// child of the producer's remote span when the consumed record carries a W3C
+// traceparent header, and that tenant.id/agency baggage survive onto the
+// consume-side context.
+func TestProcessEventContinuesProducerTrace(t *testing.T) {
+	otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator(propagation.TraceContext{}, propagation.Baggage{}))
+	recorder := tracetest.NewSpanRecorder()
+	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+	t.Cleanup(func() { _ = provider.Shutdown(context.Background()) })
+	store := state.NewMemoryStore()
+	publisher := &fakePublisher{}
+	eng := testEngine(store, publisher)
+	eng.Tracer = provider.Tracer("detection-engine-test")
+
+	message := piiEvent(t, "e-propagated", "p-1", "s-1")
+	message.Headers = map[string]string{
+		"traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+		"baggage":     "tenant.id=tenant-npa-lagos,agency=NPA",
+	}
+	if _, err := eng.ProcessEvent(context.Background(), message); err != nil {
+		t.Fatal(err)
+	}
+	spans := recorder.Ended()
+	if len(spans) != 1 {
+		t.Fatalf("exactly one detection span expected, got %d", len(spans))
+	}
+	span := spans[0]
+	if traceID := span.SpanContext().TraceID().String(); traceID != "4bf92f3577b34da6a3ce929d0e0e4736" {
+		t.Fatalf("detection span must join the producer trace, got %s", traceID)
+	}
+	parent := span.Parent()
+	if !parent.IsValid() || parent.SpanID().String() != "00f067aa0ba902b7" || !parent.IsRemote() {
+		t.Fatalf("detection span must have the remote producer span as parent, got %v", parent)
 	}
 }

@@ -8,7 +8,9 @@ import (
 	"strings"
 	"testing"
 
+	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/sdk/resource"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/metric"
@@ -77,8 +79,11 @@ func TestLoadConfigFailsClosedOnMalformedValues(t *testing.T) {
 
 // testTelemetry builds a Telemetry backed by an in-memory span recorder and a
 // real Prometheus pipeline, mirroring Setup without any network dependency.
+// The W3C tracecontext+baggage propagator is installed globally, as Setup
+// does, so extraction under test behaves exactly as in production.
 func testTelemetry(t *testing.T) (*Telemetry, *tracetest.SpanRecorder) {
 	t.Helper()
+	otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator(propagation.TraceContext{}, propagation.Baggage{}))
 	recorder := tracetest.NewSpanRecorder()
 	tracerProvider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
 	meterProvider, metricsHandler, err := newMeterPipeline(resource.NewSchemaless(attribute.String("service.name", "telemetry-test")))
@@ -146,6 +151,50 @@ func TestMiddlewareLabelsUnmatchedRoutes(t *testing.T) {
 		t.Fatalf("one span expected, got %d", len(spans))
 	}
 	assertAttribute(t, spans[0].Attributes(), "http.route", "unmatched")
+}
+
+// TestMiddlewarePropagationRoundTrip proves an incoming W3C traceparent is
+// honoured: the server span becomes a child of the remote caller's span, in
+// the caller's trace.
+func TestMiddlewarePropagationRoundTrip(t *testing.T) {
+	telemetry, recorder := testTelemetry(t)
+	const traceparent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+	handler := telemetry.Middleware(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		writer.WriteHeader(http.StatusOK)
+	}))
+	request := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+	request.Header.Set("traceparent", traceparent)
+	handler.ServeHTTP(httptest.NewRecorder(), request)
+	spans := recorder.Ended()
+	if len(spans) != 1 {
+		t.Fatalf("one span expected, got %d", len(spans))
+	}
+	if traceID := spans[0].SpanContext().TraceID().String(); traceID != "4bf92f3577b34da6a3ce929d0e0e4736" {
+		t.Fatalf("server span must join the caller's trace, got trace %s", traceID)
+	}
+	parent := spans[0].Parent()
+	if !parent.IsValid() || parent.SpanID().String() != "00f067aa0ba902b7" || !parent.IsRemote() {
+		t.Fatalf("server span must have the remote caller as parent, got %v", parent)
+	}
+}
+
+// TestMiddlewareTenantBaggageAttributes proves tenant.id and agency baggage
+// injected at the edge land as attributes on the server span (traces only —
+// metrics keep low cardinality).
+func TestMiddlewareTenantBaggageAttributes(t *testing.T) {
+	telemetry, recorder := testTelemetry(t)
+	handler := telemetry.Middleware(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		writer.WriteHeader(http.StatusOK)
+	}))
+	request := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+	request.Header.Set("baggage", "tenant.id=tenant-npa-lagos,agency=NIMASA")
+	handler.ServeHTTP(httptest.NewRecorder(), request)
+	spans := recorder.Ended()
+	if len(spans) != 1 {
+		t.Fatalf("one span expected, got %d", len(spans))
+	}
+	assertAttribute(t, spans[0].Attributes(), "tenant.id", "tenant-npa-lagos")
+	assertAttribute(t, spans[0].Attributes(), "agency", "NIMASA")
 }
 
 func TestMetricsHandlerServesRequestMetrics(t *testing.T) {

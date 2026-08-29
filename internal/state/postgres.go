@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/XSAM/otelsql"
 	_ "github.com/jackc/pgx/v5/stdlib"
 )
 
@@ -50,7 +51,11 @@ func OpenPostgres(ctx context.Context, dsn string) (*PostgresStore, error) {
 	if dsn == "" {
 		return nil, errors.New("postgres dsn is required; the detection engine cannot run without durable window state")
 	}
-	db, err := sql.Open("pgx", dsn)
+	// otelsql wraps the pgx stdlib driver so every query emits a child span
+	// of the calling detection span. With the no-op global provider
+	// (telemetry disabled) the wrapper is a pass-through; statement text is
+	// recorded but parameter values never are.
+	db, err := otelsql.Open("pgx", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open postgres connection: %w", err)
 	}

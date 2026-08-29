@@ -16,6 +16,10 @@ import (
 	"github.com/munisp/blueeconomy-security-operations/internal/engine"
 	"github.com/segmentio/kafka-go"
 	"github.com/segmentio/kafka-go/sasl/plain"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // Environment variables consumed by this package. No defaults exist for
@@ -142,11 +146,19 @@ func (c *Consumer) Fetch(ctx context.Context) (engine.Message, error) {
 	if err != nil {
 		return engine.Message{}, err
 	}
+	var headers map[string]string
+	if len(message.Headers) > 0 {
+		headers = make(map[string]string, len(message.Headers))
+		for _, header := range message.Headers {
+			headers[header.Key] = string(header.Value)
+		}
+	}
 	return engine.Message{
-		Topic: message.Topic,
-		Key:   string(message.Key),
-		Value: message.Value,
-		Raw:   message,
+		Topic:   message.Topic,
+		Key:     string(message.Key),
+		Value:   message.Value,
+		Headers: headers,
+		Raw:     message,
 	}, nil
 }
 
@@ -187,7 +199,64 @@ func (p *Publisher) Publish(ctx context.Context, topic, key string, value []byte
 	if strings.TrimSpace(topic) == "" {
 		return errors.New("alert topic is required")
 	}
-	return p.writer.WriteMessages(ctx, kafka.Message{Topic: topic, Key: []byte(key), Value: value})
+	// Producer span per egress record; the W3C traceparent/baggage of the
+	// active detection span is injected into the record headers so alert
+	// consumers continue the trace (manual carrier: kafka-go has no
+	// auto-instrumentation).
+	spanCtx, span := tracer().Start(ctx, "kafka.publish "+topic,
+		trace.WithSpanKind(trace.SpanKindProducer),
+		trace.WithAttributes(
+			attribute.String("messaging.system", "kafka"),
+			attribute.String("messaging.destination.name", topic),
+		))
+	defer span.End()
+	message := kafka.Message{Topic: topic, Key: []byte(key), Value: value}
+	carrier := headerCarrier(nil)
+	otel.GetTextMapPropagator().Inject(spanCtx, &carrier)
+	message.Headers = carrier
+	if err := p.writer.WriteMessages(ctx, message); err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, "kafka publish failed")
+		return err
+	}
+	return nil
+}
+
+// tracer resolves the global tracer: the OTLP-backed provider when telemetry
+// is enabled, otherwise the no-op default, so disabled mode is unchanged.
+func tracer() trace.Tracer {
+	return otel.Tracer("github.com/munisp/blueeconomy-security-operations/internal/kafkax")
+}
+
+// headerCarrier adapts Kafka record headers to the OpenTelemetry text-map
+// carrier.
+type headerCarrier []kafka.Header
+
+func (carrier headerCarrier) Get(key string) string {
+	for _, header := range carrier {
+		if header.Key == key {
+			return string(header.Value)
+		}
+	}
+	return ""
+}
+
+func (carrier *headerCarrier) Set(key, value string) {
+	for index, header := range *carrier {
+		if header.Key == key {
+			(*carrier)[index].Value = []byte(value)
+			return
+		}
+	}
+	*carrier = append(*carrier, kafka.Header{Key: key, Value: []byte(value)})
+}
+
+func (carrier headerCarrier) Keys() []string {
+	keys := make([]string, 0, len(carrier))
+	for _, header := range carrier {
+		keys = append(keys, header.Key)
+	}
+	return keys
 }
 
 func (p *Publisher) Close() error { return p.writer.Close() }
